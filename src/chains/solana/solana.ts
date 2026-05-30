@@ -1621,7 +1621,7 @@ export class Solana {
       logger.info('Sending transaction via sendRawTransaction');
       signature = await this.connection.sendRawTransaction(serializedTx, {
         skipPreflight: true,
-        maxRetries: 0,
+        maxRetries: 3,
       });
 
       // Try WebSocket first, fall back to polling
@@ -1654,7 +1654,7 @@ export class Solana {
       const signature = await this.connection.sendRawTransaction(rawTx, {
         skipPreflight: true,
         preflightCommitment: 'confirmed',
-        maxRetries: 0,
+        maxRetries: 3,
       });
       return signature;
     } catch (error) {
