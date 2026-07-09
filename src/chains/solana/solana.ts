@@ -1,5 +1,3 @@
-import crypto from 'crypto';
-
 import {
   TOKEN_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
@@ -14,6 +12,7 @@ import {
 import { TokenInfo } from '@solana/spl-token-registry';
 import {
   Connection,
+  ConnectionConfig,
   Keypair,
   PublicKey,
   ComputeBudgetProgram,
@@ -32,6 +31,15 @@ import fse from 'fs-extra';
 // TODO: Replace with Fastify httpErrors
 const SIMULATION_ERROR_MESSAGE = 'Transaction simulation failed: ';
 
+// Shared Connection config. disableRetryOnRateLimit turns off web3.js' built-in
+// 429 retry so the rate-limit interceptor is the single retry layer (mirrors
+// throttleLimit: 1 on the Ethereum provider) — avoids compounding retries.
+const SOLANA_CONNECTION_CONFIG: ConnectionConfig = {
+  commitment: 'confirmed',
+  disableRetryOnRateLimit: true,
+};
+
+import { ChainstackService } from '../../rpc/chainstack-service';
 import { HeliusService } from '../../rpc/helius-service';
 import { createRateLimitAwareSolanaConnection } from '../../rpc/rpc-connection-interceptor';
 import { RPCProvider } from '../../rpc/rpc-provider-base';
@@ -39,6 +47,7 @@ import { ConfigManagerCertPassphrase } from '../../services/config-manager-cert-
 import { ConfigManagerV2 } from '../../services/config-manager-v2';
 import { httpErrors } from '../../services/error-handler';
 import { logger, redactUrl } from '../../services/logger';
+import { encryptSecret, decryptSecret, isLegacyKeystore } from '../../services/secure-keystore';
 import { TokenService } from '../../services/token-service';
 import { getSafeWalletFilePath, isHardwareWallet as isHardwareWalletUtil } from '../../wallet/utils';
 
@@ -83,14 +92,49 @@ export class Solana {
     // Initialize RPC connection based on provider
     if (rpcProvider === 'helius') {
       this.initializeHeliusProvider();
+    } else if (rpcProvider === 'chainstack') {
+      this.initializeChainstackProvider();
     } else {
       // Default: use nodeURL
       this.connection = createRateLimitAwareSolanaConnection(
-        new Connection(this.config.nodeURL, {
-          commitment: 'confirmed',
-        }),
+        new Connection(this.config.nodeURL, SOLANA_CONNECTION_CONFIG),
         this.config.nodeURL,
       );
+    }
+  }
+
+  /**
+   * Initialize Chainstack RPC provider
+   *
+   * Chainstack discovery runs in the async init() after construction; we
+   * pre-seed `this.connection` with nodeURL and, on success, swap it to the
+   * discovered Chainstack endpoint once the Platform API returns the node.
+   */
+  private initializeChainstackProvider() {
+    // Placeholder connection — swapped to the Chainstack URL in init() after discovery.
+    this.connection = createRateLimitAwareSolanaConnection(
+      new Connection(this.config.nodeURL, SOLANA_CONNECTION_CONFIG),
+      this.config.nodeURL,
+    );
+
+    try {
+      const configManager = ConfigManagerV2.getInstance();
+      const apiKey = configManager.get('apiKeys.chainstack') || '';
+
+      if (!apiKey || apiKey.trim() === '' || apiKey.includes('YOUR_')) {
+        logger.warn(`⚠️ Chainstack provider selected but no valid API key configured`);
+        logger.info(`Using standard RPC from nodeURL: ${redactUrl(this.config.nodeURL)}`);
+        return;
+      }
+
+      this.rpcProviderService = new ChainstackService(
+        { apiKey },
+        { chain: 'solana', network: this.network, chainId: this.config.chainID },
+      );
+
+      logger.info(`✅ Chainstack API key configured (length: ${apiKey.length} chars)`);
+    } catch (error: any) {
+      logger.warn(`Failed to initialize Chainstack provider: ${error.message}, falling back to standard RPC`);
     }
   }
 
@@ -108,9 +152,7 @@ export class Solana {
         logger.warn(`⚠️ Helius provider selected but no valid API key configured`);
         logger.info(`Using standard RPC from nodeURL: ${redactUrl(this.config.nodeURL)}`);
         this.connection = createRateLimitAwareSolanaConnection(
-          new Connection(this.config.nodeURL, {
-            commitment: 'confirmed',
-          }),
+          new Connection(this.config.nodeURL, SOLANA_CONNECTION_CONFIG),
           this.config.nodeURL,
         );
         return;
@@ -127,19 +169,12 @@ export class Solana {
       logger.info(`Initializing Solana connector for network: ${this.network}, RPC URL: ${redactUrl(rpcUrl)}`);
       logger.info(`✅ Helius API key configured (length: ${apiKey.length} chars)`);
 
-      this.connection = createRateLimitAwareSolanaConnection(
-        new Connection(rpcUrl, {
-          commitment: 'confirmed',
-        }),
-        rpcUrl,
-      );
+      this.connection = createRateLimitAwareSolanaConnection(new Connection(rpcUrl, SOLANA_CONNECTION_CONFIG), rpcUrl);
     } catch (error: any) {
       // If Helius config not found (e.g., in tests), fallback to standard RPC
       logger.warn(`Failed to initialize Helius provider: ${error.message}, falling back to standard RPC`);
       this.connection = createRateLimitAwareSolanaConnection(
-        new Connection(this.config.nodeURL, {
-          commitment: 'confirmed',
-        }),
+        new Connection(this.config.nodeURL, SOLANA_CONNECTION_CONFIG),
         this.config.nodeURL,
       );
     }
@@ -161,9 +196,28 @@ export class Solana {
 
   private async init(): Promise<void> {
     try {
-      // Initialize RPC provider service if configured
+      // Initialize RPC provider service if configured. Some providers
+      // (Chainstack) only know their HTTP URL after initialize() resolves
+      // discovery; others (Helius) return it eagerly. Treat both uniformly:
+      // if getHttpUrl() yields a URL, swap the connection to it.
       if (this.rpcProviderService) {
-        await this.rpcProviderService.initialize();
+        try {
+          await this.rpcProviderService.initialize();
+
+          const rpcUrl = this.rpcProviderService.getHttpUrl();
+          if (rpcUrl) {
+            logger.info(`Using ${this.rpcProviderService.getProviderName()} RPC URL: ${redactUrl(rpcUrl)}`);
+            this.connection = createRateLimitAwareSolanaConnection(
+              new Connection(rpcUrl, SOLANA_CONNECTION_CONFIG),
+              rpcUrl,
+            );
+          }
+        } catch (providerError: any) {
+          logger.warn(
+            `${this.rpcProviderService.getProviderName()} initialize failed: ${providerError.message}, using nodeURL fallback`,
+          );
+          this.rpcProviderService = undefined;
+        }
       }
     } catch (e) {
       logger.error(`Failed to initialize ${this.network}: ${e}`);
@@ -268,6 +322,19 @@ export class Solana {
       }
       const decrypted = await this.decrypt(encryptedPrivateKey, walletKey);
 
+      // Migrate legacy (PBKDF2-5000 + AES-256-CTR) key files to the hardened format on
+      // unlock, and tighten file permissions to owner-only (hummingbot/gateway#652).
+      if (isLegacyKeystore(encryptedPrivateKey)) {
+        try {
+          const upgraded = await this.encrypt(decrypted, walletKey);
+          await fse.writeFile(safeWalletPath, upgraded, { mode: 0o600 });
+          await fse.chmod(safeWalletPath, 0o600);
+          logger.info(`Upgraded keystore for ${validatedAddress} to the hardened format (scrypt + AES-256-GCM)`);
+        } catch (migrateError) {
+          logger.warn(`Failed to upgrade keystore for ${validatedAddress}: ${(migrateError as Error).message}`);
+        }
+      }
+
       return Keypair.fromSecretKey(new Uint8Array(bs58.decode(decrypted)));
     } catch (error) {
       if (error.message.includes('Invalid Solana address')) {
@@ -311,47 +378,20 @@ export class Solana {
     }
   }
 
+  /**
+   * Encrypt a wallet secret for at-rest storage using the hardened keystore format
+   * (scrypt + AES-256-GCM). See services/secure-keystore.ts and hummingbot/gateway#652.
+   */
   async encrypt(secret: string, password: string): Promise<string> {
-    const algorithm = 'aes-256-ctr';
-    const iv = crypto.randomBytes(16);
-    const salt = crypto.randomBytes(32);
-    const key = crypto.pbkdf2Sync(password, new Uint8Array(salt), 5000, 32, 'sha512');
-    const cipher = crypto.createCipheriv(algorithm, new Uint8Array(key), new Uint8Array(iv));
-
-    const encryptedBuffers = [
-      new Uint8Array(cipher.update(new Uint8Array(Buffer.from(secret)))),
-      new Uint8Array(cipher.final()),
-    ];
-    const encrypted = Buffer.concat(encryptedBuffers);
-
-    const ivJSON = iv.toJSON();
-    const saltJSON = salt.toJSON();
-    const encryptedJSON = encrypted.toJSON();
-
-    return JSON.stringify({
-      algorithm,
-      iv: ivJSON,
-      salt: saltJSON,
-      encrypted: encryptedJSON,
-    });
+    return encryptSecret(secret, password);
   }
 
+  /**
+   * Decrypt a wallet secret. Reads both the hardened format and the legacy
+   * (PBKDF2-5000 + AES-256-CTR) format so existing wallets keep working.
+   */
   async decrypt(encryptedSecret: string, password: string): Promise<string> {
-    const hash = JSON.parse(encryptedSecret);
-    const salt = new Uint8Array(Buffer.from(hash.salt, 'utf8'));
-    const iv = new Uint8Array(Buffer.from(hash.iv, 'utf8'));
-
-    const key = crypto.pbkdf2Sync(password, salt, 5000, 32, 'sha512');
-
-    const decipher = crypto.createDecipheriv(hash.algorithm, new Uint8Array(key), iv);
-
-    const decryptedBuffers = [
-      new Uint8Array(decipher.update(new Uint8Array(Buffer.from(hash.encrypted, 'hex')))),
-      new Uint8Array(decipher.final()),
-    ];
-    const decrypted = Buffer.concat(decryptedBuffers);
-
-    return decrypted.toString();
+    return decryptSecret(encryptedSecret, password);
   }
 
   /**
@@ -1886,10 +1926,25 @@ export class Solana {
 
       // Import error helpers and parser
       const { simulationFailed, insufficientBalance, slippageExceeded } = await import('../../services/error-handler');
-      const { parseSolanaError } = await import('./solana-error-parser');
+      const { parseSolanaError, extractProgramLogs } = await import('./solana-error-parser');
 
       // Parse the error using the utility
       const parsedError = parseSolanaError(errorMessage);
+
+      // Compose a detailed message including the failing instruction index and
+      // program logs, so callers can diagnose failures without digging through
+      // Gateway server logs.
+      const buildDetail = (base: string): string => {
+        const parts = [base];
+        if (parsedError.instructionIndex !== null) {
+          parts.push(`Failing instruction index: ${parsedError.instructionIndex}.`);
+        }
+        const logs = extractProgramLogs(errorMessage);
+        if (logs.length > 0) {
+          parts.push(`Program logs:\n${logs.join('\n')}`);
+        }
+        return parts.join('\n');
+      };
 
       // Throw appropriate error based on parsed type
       switch (parsedError.type) {
@@ -1899,19 +1954,23 @@ export class Solana {
         case 'INSUFFICIENT_BALANCE':
           throw insufficientBalance(parsedError.message);
 
+        case 'INSTRUCTION_ERROR':
         case 'INVALID_POSITION':
         case 'PRICE_LIMIT_OVERFLOW':
         case 'ACCOUNT_NOT_FOUND':
         case 'MATH_OVERFLOW':
-          throw simulationFailed(parsedError.message);
+          logger.error('Transaction simulation failed:', simulationError);
+          throw simulationFailed(buildDetail(parsedError.message));
 
         default:
           // Generic simulation failure
           logger.error('Transaction simulation failed:', simulationError);
           throw simulationFailed(
-            parsedError.errorCodeHex
-              ? `Transaction simulation failed. Error code: ${parsedError.errorCodeHex}.`
-              : 'Transaction simulation failed.',
+            buildDetail(
+              parsedError.errorCodeHex
+                ? `Transaction simulation failed. Error code: ${parsedError.errorCodeHex}.`
+                : 'Transaction simulation failed.',
+            ),
           );
       }
     }
